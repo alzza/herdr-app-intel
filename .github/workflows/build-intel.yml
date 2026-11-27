@@ -1,0 +1,152 @@
+# Builds herdrdev/herdr-app for Intel Macs (x86_64-apple-darwin) and
+# publishes Herdr.app as a GitHub Release of this repo.
+# Upstream ships macOS builds for Apple Silicon only; herdr-core already has
+# an official macos-x86_64 build, so only the app is built here.
+name: build intel mac
+run-name: ${{ format('herdr-app {0} for Intel Mac', inputs.tag || 'latest') }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (e.g. v0.1.18). Empty = latest."
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if this release already exists."
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-intel
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: herdrdev/herdr-app
+  # Same versions as upstream release.yml / README "Build from source".
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WANT:-}" ]; then
+            tag="$WANT"
+          else
+            tag=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM" 'v*' \
+              | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          [ -n "$tag" ] || { echo "no upstream tag found"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${FORCE:-false}" != "true" ]; then
+            echo "release $tag already exists, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "upstream tag: $tag"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - name: Checkout this repo (install script)
+        uses: actions/checkout@v4
+        with:
+          path: self
+      - name: Checkout upstream herdr-app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.TAG }}
+          path: herdr-app
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            herdr-app/target
+          key: intel-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('herdr-app/Cargo.lock') }}-${{ env.TAG }}
+          restore-keys: |
+            intel-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('herdr-app/Cargo.lock') }}-
+            intel-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Host info
+        run: uname -a; sw_vers; sysctl -n machdep.cpu.brand_string; rustc -vV; zig version
+      - name: Allow Intel in scripts/package
+        working-directory: herdr-app
+        run: |
+          set -euo pipefail
+          # Upstream's packer refuses Intel Macs only by policy; drop that guard.
+          perl -0pi -e 's/if \[\[ \$os == macos && \$arch != aarch64 \]\]; then\n.*?\nfi\n//s' scripts/package
+          if grep -q "Intel Macs aren't supported" scripts/package; then echo "guard still present"; exit 1; fi
+      - name: Build and pack (upstream scripts/package, ad hoc signed)
+        working-directory: herdr-app
+        run: scripts/package
+      - name: Verify
+        working-directory: herdr-app
+        run: |
+          set -euo pipefail
+          out=dist/herdr-app-macos-x86_64.tar.gz
+          mkdir -p /tmp/check && tar -xzf "$out" -C /tmp/check
+          bin=/tmp/check/Herdr.app/Contents/MacOS/Herdr
+          file "$bin"
+          lipo -archs "$bin" | grep -qx x86_64
+          ver=$("$bin" --version)
+          echo "$ver"
+          [ "$ver" = "herdr-app ${TAG#v}" ]
+          codesign --verify --deep --strict /tmp/check/Herdr.app
+          tar -xOf "$out" Herdr.app/Contents/Resources/LICENSE | cmp - LICENSE
+      - name: DMG (unsigned, drag and drop)
+        working-directory: herdr-app
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/dmg && mkdir -p /tmp/dmg
+          tar -xzf dist/herdr-app-macos-x86_64.tar.gz -C /tmp/dmg
+          ln -s /Applications /tmp/dmg/Applications
+          hdiutil create -volname Herdr -srcfolder /tmp/dmg -ov -format UDZO dist/Herdr-x86_64.dmg
+      - name: Checksums and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd herdr-app/dist
+          shasum -a 256 herdr-app-macos-x86_64.tar.gz Herdr-x86_64.dmg > SHA256SUMS
+          cat SHA256SUMS
+          cp ../../self/install.sh install.sh
+          notes="Unofficial Intel Mac (x86_64) build of [herdr-app ${TAG}](https://github.com/${UPSTREAM}/releases/tag/${TAG}), built from upstream tag ${TAG} with upstream scripts/package on macos-15-intel. Ad hoc signed, not notarized.
+
+          Install: \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | sh\`"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber herdr-app-macos-x86_64.tar.gz Herdr-x86_64.dmg SHA256SUMS install.sh
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "herdr-app ${TAG} (Intel Mac)" --notes "$notes" --latest \
+              herdr-app-macos-x86_64.tar.gz Herdr-x86_64.dmg SHA256SUMS install.sh
+          fi
