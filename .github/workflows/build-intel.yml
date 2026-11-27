@@ -6,6 +6,9 @@ name: build intel mac
 run-name: ${{ format('herdr-app {0} for Intel Mac', inputs.tag || 'latest') }}
 
 on:
+  schedule:
+    # Check upstream every 6 hours (UTC); skips macOS build if release already exists.
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       tag:
